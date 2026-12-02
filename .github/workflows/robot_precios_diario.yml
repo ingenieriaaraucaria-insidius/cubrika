@@ -1,0 +1,28 @@
+name: Cubrika Robot Diario UF y Precios
+
+on:
+  schedule:
+    # 08:30 UTC = 05:30 AM hora Chile (verano) / 04:30 AM (invierno)
+    - cron: '30 8 * * *'
+  workflow_dispatch:
+
+jobs:
+  actualizar-precios:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: pip install -r automation/requirements.txt
+
+      - name: Ejecutar robot diario UF y precios
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python automation/actualizar_precios.py
