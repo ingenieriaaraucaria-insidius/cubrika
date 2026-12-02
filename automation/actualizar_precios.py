@@ -15,6 +15,7 @@ import statistics
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -26,7 +27,18 @@ try:
 except Exception:
     TZ_CHILE = timezone(timedelta(hours=-3))
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+
+def _limpiar_supabase_url(raw_url):
+    u = (raw_url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    parsed = urlparse(u)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return u
+
+
+SUPABASE_URL = _limpiar_supabase_url(os.environ.get("SUPABASE_URL", ""))
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
 IVA_FACTOR = 1.19
@@ -48,18 +60,19 @@ HEADERS_WEB = {
 
 
 # =====================================================================
-# 1. CLIENTE SUPABASE REST (SERVICE ROLE)
+# 1. CLIENTE SUPABASE REST (SERVICE ROLE / SECRET KEY)
 # =====================================================================
 
 def _sb_headers(extra=None):
     h = {
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
         "Content-Type": "application/json",
         "Accept": "application/json",
         "Accept-Profile": "public",
         "Content-Profile": "public",
     }
+    if SUPABASE_SERVICE_ROLE_KEY.startswith("eyJ"):
+        h["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
     if extra:
         h.update(extra)
     return h
@@ -188,7 +201,6 @@ def obtener_uf_oficial(hoy):
         except Exception as e:
             print(f"[UF] Aviso en fuente: {e}")
 
-    # Respaldo final: último registro en indicadores_uf de Supabase
     ultimas = sb_get_all("indicadores_uf", "select=fecha,valor_uf,fuente&order=fecha.desc&limit=1")
     if ultimas:
         val = float(ultimas[0]["valor_uf"])
@@ -215,7 +227,6 @@ def _validar_precio_clp(valor):
 
 
 def _buscar_precio_en_json(obj):
-    """Recorre objetos JSON-LD / Offers buscando precio de producto."""
     if isinstance(obj, list):
         for elem in obj:
             p = _buscar_precio_en_json(elem)
@@ -235,7 +246,6 @@ def _buscar_precio_en_json(obj):
         if clave in obj and obj[clave] is not None:
             raw = obj[clave]
             if isinstance(raw, (int, float)):
-                # VTEX a veces entrega precios multiplicados por 100 solo si hay centavos; en CLP suele ser entero directo
                 p = _validar_precio_clp(raw)
                 if p:
                     return p
@@ -261,7 +271,6 @@ def extraer_precio_bruto_url(url):
     html = res.text
     soup = BeautifulSoup(html, "html.parser")
 
-    # 1. JSON-LD estándar (Schema.org Product/Offer)
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw_json = script.string or script.get_text()
         if not raw_json:
@@ -274,7 +283,6 @@ def extraer_precio_bruto_url(url):
         except Exception:
             continue
 
-    # 2. Metatags estándar (OpenGraph / Microdata)
     meta_selectores = [
         {"property": "product:price:amount"},
         {"property": "og:price:amount"},
@@ -289,7 +297,6 @@ def extraer_precio_bruto_url(url):
             if precio:
                 return precio
 
-    # 3. JSON embebido típico en e-commerce chilenos (Next.js / VTEX / Magento)
     patrones = [
         r'"(?:eventPrice|internetPrice|normalPrice|sellingPrice|spotPrice|Price)"\s*:\s*"?(\d{2,8}(?:[.,]\d{1,3})?)"?',
         r'"price"\s*:\s*"?(\d{2,8})"?\s*,\s*"priceCurrency"\s*:\s*"CLP"',
@@ -320,7 +327,6 @@ def main():
 
     print(f"=== CUBRIKA ROBOT DIARIO ({ahora.strftime('%d/%m/%Y %H:%M')} Chile) ===")
 
-    # 1. UF oficial del día
     uf_hoy, uf_fuente = obtener_uf_oficial(ahora)
     print(f"[UF] {fecha_iso}: ${uf_hoy:,.2f} (fuente: {uf_fuente})")
     sb_upsert(
@@ -334,7 +340,6 @@ def main():
         on_conflict="fecha",
     )
 
-    # 2. Leer catálogo de insumos y fuentes web activas
     insumos = sb_get_all(
         "insumos",
         "select=codigo,nombre,tipo,precio_neto,precio_base_clp,uf_referencia,fuente_precio",
@@ -347,7 +352,6 @@ def main():
     )
     print(f"[DB] Insumos: {len(insumos)} | Fuentes web activas: {len(fuentes)}")
 
-    # 3. Consultar fuentes web agrupadas por insumo
     resultados_por_insumo = {}
     stats = {"ok": 0, "outlier": 0, "error": 0, "web_actualizados": 0, "uf_actualizados": 0}
 
@@ -387,10 +391,8 @@ def main():
             )
             stats["error"] += 1
 
-        # Pausa breve para no saturar servidores de proveedores
         time.sleep(0.8)
 
-    # 4. Filtro estadístico anti-outliers (Mediana +/-35% + máximo conservador)
     codigos_con_web_ok = set()
 
     for icod, lecturas in resultados_por_insumo.items():
@@ -432,7 +434,6 @@ def main():
                     },
                 )
         else:
-            # 1 sola lectura: valida contra referencia UF (+/-45%) para evitar errores de formato/empaque
             lec = lecturas[0]
             es_valido = True
             if ref_uf and ref_uf > 0:
@@ -475,7 +476,6 @@ def main():
             stats["web_actualizados"] += 1
             print(f"  [APLICADO WEB] {icod} -> ${precio_elegido:,} neto")
 
-    # 5. Reajuste por UF para todos los insumos sin precio web válido hoy
     for ins in insumos:
         icod = ins["codigo"]
         if icod in codigos_con_web_ok:
